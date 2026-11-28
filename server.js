@@ -1,10 +1,20 @@
 // server.js — start step for the Pxxl web service.
 //
 // Reads the node credentials from environment variables, writes a
-// temporary Xray config for a VLESS-over-WebSocket inbound, and runs
+// temporary Xray config for a VLESS-over-XHTTP inbound, and runs
 // the Xray binary prepared by setup.js. The binary listens on
 // 0.0.0.0:$PORT (the port Pxxl injects); TLS is terminated by Pxxl's
-// edge, so the hop inside the container is plain WebSocket.
+// edge, so the hop inside the container is plain HTTP.
+//
+// Transport note (2026-11-29): the first deploy used WebSocket, but
+// the Pxxl edge (Cloudflare-fronted) answers 426 Upgrade Required
+// to ANY request carrying `Upgrade: websocket` headers, before it
+// reaches the container — plain HTTP does reach the container
+// (plain GET on the path returns 400 from Xray, other paths 404).
+// So the edge blocks WS upgrades wholesale and the transport is
+// XHTTP, which rides plain HTTP/1.1 POST / HTTP/2 with no Upgrade
+// header. Xray 25.10.15 also warns that WS is deprecated in favour
+// of XHTTP, so this is the supported path anyway.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -21,13 +31,13 @@ function readSettings() {
     console.error('UUID required: set the UUID environment variable in the Pxxl panel');
     process.exit(1);
   }
-  const wsPath = process.env.WSPATH || process.env.API_ROUTE || '/api/v1/sync';
+  const xhttpPath = process.env.WSPATH || process.env.API_ROUTE || '/api/v1/sync';
   const port = Number.parseInt(process.env.PORT || '8080', 10);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     console.error(`invalid PORT: ${process.env.PORT}`);
     process.exit(1);
   }
-  return { uuid, wsPath, port };
+  return { uuid, xhttpPath, port };
 }
 
 function ensureBinary() {
@@ -44,7 +54,7 @@ function ensureBinary() {
   }
 }
 
-function buildXrayConfig({ uuid, wsPath, port }) {
+function buildXrayConfig({ uuid, xhttpPath, port }) {
   // No explicit dns section: Xray falls back to the system resolver
   // (the container's /etc/resolv.conf), which is the reliable choice
   // inside a PaaS container. Hard-coded DoH endpoints failed to answer
@@ -61,8 +71,8 @@ function buildXrayConfig({ uuid, wsPath, port }) {
           decryption: 'none',
         },
         streamSettings: {
-          network: 'ws',
-          wsSettings: { path: wsPath },
+          network: 'xhttp',
+          xhttpSettings: { path: xhttpPath },
         },
         sniffing: {
           enabled: true,
@@ -100,7 +110,7 @@ function main() {
   fs.writeFileSync(configPath, JSON.stringify(buildXrayConfig(settings)));
 
   console.log(
-    `server: starting xray on 0.0.0.0:${settings.port} path=${settings.wsPath}`
+    `server: starting xray on 0.0.0.0:${settings.port} xhttp path=${settings.xhttpPath}`
   );
   const child = spawn(BINARY_PATH, ['run', '-c', configPath], {
     stdio: 'inherit',
